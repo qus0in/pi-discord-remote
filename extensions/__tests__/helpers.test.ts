@@ -229,3 +229,18 @@ describe("withTimeout", () => {
     await withTimeout(Promise.resolve("ok"), 10_000, "timer_cleanup");
   });
 });
+
+import { checkChannelGuild } from "../helpers.js";
+
+describe("checkChannelGuild", () => {
+  const text = (guildId: string | null) => ({ isTextBased: () => true, guildId });
+  it("allows text channel in configured guild", () => {
+    expect(checkChannelGuild(text("g1"), "g1")).toBeNull();
+  });
+  it("rejects other guild, DM, non-text, null", () => {
+    expect(checkChannelGuild(text("g2"), "g1")).toBe("wrong_guild");
+    expect(checkChannelGuild(text(null), "g1")).toBe("wrong_guild");
+    expect(checkChannelGuild({ isTextBased: () => false, guildId: "g1" }, "g1")).toBe("wrong_guild");
+    expect(checkChannelGuild(null, "g1")).toBe("wrong_guild");
+  });
+});

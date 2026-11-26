@@ -52,3 +52,14 @@ describe("state.json", () => {
     delete process.env.DISCORD_TOKEN;
   });
 });
+
+describe("reload shutdown", () => {
+  it("does not overwrite state.json with null", async () => {
+    await writeActiveChannelState("12345678901234567");
+    const { pi, handlers } = makePi();
+    discordRemote(pi);
+    await handlers.session_shutdown({ reason: "reload" });
+    expect(JSON.parse(await readFile(STATE_FILE, "utf-8")).activeChannelId).toBe("12345678901234567");
+    await handlers.session_shutdown({ reason: "quit" });
+  });
+});

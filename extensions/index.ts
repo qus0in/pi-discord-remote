@@ -44,6 +44,7 @@ import {
   isAbortLikeError,
   sleep,
   withTimeout,
+  checkChannelGuild,
 } from "./helpers.js";
 
 // ─── Reconnection constants ──────────────────────────────────────────────────
@@ -202,6 +203,14 @@ export default function (pi: ExtensionAPI) {
     const target = channelId?.trim() || runtime.activeChannelId;
     if (!target) return { ok: false, error: "no_active_channel" };
     if (!/^\d{17,20}$/.test(target)) return { ok: false, error: "invalid_channel_id" };
+    if (channelId?.trim()) {
+      try {
+        const ch = await withTimeout(client.channels.fetch(target), 15_000, "fetch_channel");
+        if (checkChannelGuild(ch as any, activeConfig?.guildId)) return { ok: false, error: "wrong_guild" };
+      } catch {
+        return { ok: false, error: "wrong_guild" };
+      }
+    }
     try {
       const resp = await withTimeout(
         fetch(`https://discord.com/api/v10/channels/${target}/messages`, {
@@ -669,7 +678,12 @@ export default function (pi: ExtensionAPI) {
       client = null;
     }
     activeConfig = null;
-    runtime.activeChannelId = null;
+    if (event.reason === "reload") {
+      // Keep state.json intact across reload; the new instance restores the channel.
+      activeChannelIdValue = null;
+    } else {
+      runtime.activeChannelId = null;
+    }
     runtime.sessionChannelName = null;
   });
 

@@ -151,3 +151,16 @@ export async function withTimeout<T>(
     if (timer) clearTimeout(timer);
   }
 }
+
+/**
+ * Validate that a fetched channel is a text channel in the configured guild.
+ * Returns an error code, or null when allowed.
+ */
+export function checkChannelGuild(
+  channel: { isTextBased?: () => boolean; guildId?: string | null } | null | undefined,
+  guildId: string | undefined,
+): "wrong_guild" | null {
+  if (!channel || typeof channel.isTextBased !== "function" || !channel.isTextBased()) return "wrong_guild";
+  if (!guildId || channel.guildId !== guildId) return "wrong_guild";
+  return null;
+}

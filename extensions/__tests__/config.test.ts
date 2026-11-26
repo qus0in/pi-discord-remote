@@ -206,3 +206,15 @@ describe("saveConfig + loadConfig", () => {
     }
   });
 });
+
+describe("config permissions", () => {
+  it("saveConfig writes mode 600 and loadConfig tightens wider modes", async () => {
+    const { saveConfig, loadConfig, CONFIG_FILE } = await import("../config.js");
+    const { stat, chmod } = await import("node:fs/promises");
+    await saveConfig({ token: "t", guildId: "g" });
+    expect((await stat(CONFIG_FILE)).mode & 0o777).toBe(0o600);
+    await chmod(CONFIG_FILE, 0o644);
+    await loadConfig();
+    expect((await stat(CONFIG_FILE)).mode & 0o777).toBe(0o600);
+  });
+});

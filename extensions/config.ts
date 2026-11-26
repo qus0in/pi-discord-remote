@@ -3,7 +3,8 @@
  * Config is persisted to ~/.pi/agent/pi-discord-remote/config.json.
  */
 
-import { readFile, writeFile, mkdir, chmod, rename } from "node:fs/promises";
+import { readFile, writeFile, mkdir, chmod, rename, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -35,6 +36,13 @@ export interface Config {
 export async function loadConfig(): Promise<Config | null> {
   try {
     const cfg = JSON.parse(await readFile(CONFIG_FILE, "utf-8")) as Config;
+    // Tighten overly permissive permissions (anything beyond owner read/write)
+    try {
+      const mode = (await stat(CONFIG_FILE)).mode & 0o777;
+      if (mode & 0o177) await chmod(CONFIG_FILE, 0o600);
+    } catch {
+      // best effort
+    }
     // Allow DISCORD_TOKEN env var to override the config token
     if (process.env.DISCORD_TOKEN) {
       cfg.token = process.env.DISCORD_TOKEN;
@@ -57,7 +65,10 @@ export async function loadConfig(): Promise<Config | null> {
 
 export async function saveConfig(cfg: Config): Promise<void> {
   await mkdir(CONFIG_DIR, { recursive: true });
-  await writeFile(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n");
+  const tmp = `${CONFIG_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, CONFIG_FILE);
 }
 
 /** Default config template shown in the editor when no config exists. */
@@ -85,7 +96,7 @@ export function defaultConfigTemplate(): string {
  */
 export async function writeActiveChannelState(activeChannelId: string | null): Promise<void> {
   await mkdir(CONFIG_DIR, { recursive: true });
-  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  const tmp = `${STATE_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   const body = JSON.stringify({ activeChannelId, updatedAt: new Date().toISOString() }, null, 2) + "\n";
   await writeFile(tmp, body, { mode: 0o600 });
   await chmod(tmp, 0o600);
