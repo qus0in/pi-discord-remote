@@ -58,6 +58,10 @@ For CI or headless setups, you can skip `setup` entirely and set these env vars:
 | `DISCORD_GUILD_ID` | Guild (server) ID |
 | `DISCORD_CATEGORY_ID` | Optional category ID |
 
+## Programmatic API
+
+Other extensions or CLIs can post to the bot's channel. On load the extension registers `globalThis[Symbol.for("pi-discord-remote.api")] = { send(payload, channelId?), activeChannelId() }` and removes it on `session_shutdown` (a reload re-registers a fresh instance). `payload` is a Discord message JSON (`{ content?, embeds? }`); without `channelId` the current active channel is used. `send` resolves `{ ok: boolean, error?: string }` and returns `{ ok: false, error: "not_connected" }` when the bot isn't connected. Whenever the active channel is set or changes, `<config dir>/state.json` (`PI_DISCORD_REMOTE_CONFIG_DIR` or `~/.pi/agent/pi-discord-remote`) is written with `{ "activeChannelId", "updatedAt" }` (mode 600, never containing the token); on stop/quit `activeChannelId` becomes `null`.
+
 ## Config reference
 
 | Key | Type | Default | Description |

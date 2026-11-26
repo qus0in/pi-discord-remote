@@ -35,7 +35,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 
-import { loadConfig, saveConfig, CONFIG_FILE, defaultConfigTemplate } from "./config.js";
+import { loadConfig, saveConfig, writeActiveChannelState, CONFIG_FILE, defaultConfigTemplate } from "./config.js";
 import type { Config } from "./config.js";
 import {
   makeChannelName,
@@ -60,6 +60,11 @@ interface RuntimeState {
   sessionChannelName: string | null;
 }
 type ChannelHandoff = RuntimeState & { activeChannelId: string };
+export const API_KEY = Symbol.for("pi-discord-remote.api");
+export interface DiscordRemoteApi {
+  send(payload: { content?: string; embeds?: unknown[] }, channelId?: string): Promise<{ ok: boolean; error?: string }>;
+  activeChannelId(): string | null;
+}
 const reloadState = globalThis as typeof globalThis & { [RELOAD_CHANNEL]?: ChannelHandoff };
 
 function errorCode(err: unknown): string | number | undefined {
@@ -70,7 +75,20 @@ function errorCode(err: unknown): string | number | undefined {
 export default function (pi: ExtensionAPI) {
   let client: Client | null = null;
   let activeConfig: Config | null = null;
-  const runtime: RuntimeState = { activeChannelId: null, sessionChannelName: null };
+  let activeChannelIdValue: string | null = null;
+  const runtime: RuntimeState = {
+    get activeChannelId() {
+      return activeChannelIdValue;
+    },
+    set activeChannelId(id: string | null) {
+      if (id === activeChannelIdValue) return;
+      activeChannelIdValue = id;
+      writeActiveChannelState(id).catch((err) =>
+        console.error("[pi-discord-remote] Failed to write state:", errorCode(err)),
+      );
+    },
+    sessionChannelName: null,
+  };
 
   let agentBusy = false;
   let pendingReplyChannelId: string | null = null;
@@ -174,6 +192,42 @@ export default function (pi: ExtensionAPI) {
 
     return { ok: true };
   }
+
+  async function sendPayloadViaApi(
+    payload: { content?: string; embeds?: unknown[] },
+    channelId?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const token = activeConfig?.token?.trim();
+    if (!client?.isReady() || !token) return { ok: false, error: "not_connected" };
+    const target = channelId?.trim() || runtime.activeChannelId;
+    if (!target) return { ok: false, error: "no_active_channel" };
+    if (!/^\d{17,20}$/.test(target)) return { ok: false, error: "invalid_channel_id" };
+    try {
+      const resp = await withTimeout(
+        fetch(`https://discord.com/api/v10/channels/${target}/messages`, {
+          method: "POST",
+          headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ content: payload?.content, embeds: payload?.embeds }),
+        }),
+        20_000,
+        "discord_api_send",
+      );
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        if (resp.status === 404) return { ok: false, error: `unknown_channel:${target}` };
+        return { ok: false, error: `discord_http_${resp.status}:${body.slice(0, 200).replaceAll(token, "***")}` };
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message ?? "send_failed").replaceAll(token, "***") };
+    }
+  }
+
+  const api: DiscordRemoteApi = {
+    send: sendPayloadViaApi,
+    activeChannelId: () => runtime.activeChannelId,
+  };
+  (globalThis as any)[API_KEY] = api;
 
   async function sendAttachmentToActiveChannel(params: {
     channelId?: string;
@@ -598,6 +652,7 @@ export default function (pi: ExtensionAPI) {
   // ── Session cleanup ───────────────────────────────────────────────────────
 
   pi.on("session_shutdown", async (event) => {
+    if ((globalThis as any)[API_KEY] === api) delete (globalThis as any)[API_KEY];
     // Reject any pending question so tool execution doesn't hang
     if (questionRejecter) {
       questionRejecter(new Error("Session shut down"));

@@ -3,7 +3,7 @@
  * Config is persisted to ~/.pi/agent/pi-discord-remote/config.json.
  */
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, chmod, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -14,6 +14,7 @@ if (process.env.VITEST && (!override || CONFIG_DIR === defaultConfigDir)) {
   throw new Error("Discord config tests require an isolated PI_DISCORD_REMOTE_CONFIG_DIR");
 }
 export const CONFIG_FILE = join(CONFIG_DIR, "config.json");
+export const STATE_FILE = join(CONFIG_DIR, "state.json");
 
 export interface Config {
   token: string;
@@ -76,4 +77,17 @@ export function defaultConfigTemplate(): string {
       2,
     ) + "\n"
   );
+}
+
+/**
+ * Persist the active channel for other extensions/CLIs. Never contains secrets.
+ * Written atomically with file mode 600.
+ */
+export async function writeActiveChannelState(activeChannelId: string | null): Promise<void> {
+  await mkdir(CONFIG_DIR, { recursive: true });
+  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  const body = JSON.stringify({ activeChannelId, updatedAt: new Date().toISOString() }, null, 2) + "\n";
+  await writeFile(tmp, body, { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, STATE_FILE);
 }
