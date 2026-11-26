@@ -28,9 +28,10 @@
     ],
     "image": "https://raw.githubusercontent.com/t2o2/pi-discord-remote/main/assets/banner.jpeg"
   },
+  "packageManager": "pnpm@12.14.0",
   "scripts": {
     "build": "tsc",
-    "prepublishOnly": "npm run build",
+    "prepublishOnly": "pnpm run build",
     "check": "tsc --noEmit",
     "test": "vitest run extensions",
     "test:watch": "vitest extensions"
