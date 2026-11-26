@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdir, writeFile, readFile, rename, rm } from "node:fs/promises";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -46,12 +46,18 @@ describe("saveConfig + loadConfig", () => {
   let tempDir: string;
 
   beforeEach(async () => {
-    tempDir = join(tmpdir(), `pi-discord-remote-test-${Date.now()}`);
-    await mkdir(tempDir, { recursive: true });
+    tempDir = await mkdtemp(join(tmpdir(), "pi-discord-remote-test-"));
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => ({
+      ...await importOriginal<typeof import("node:os")>(),
+      homedir: () => tempDir,
+    }));
   });
 
   afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    vi.doUnmock("node:os");
+    vi.resetModules();
+    await rm(tempDir, { recursive: true, force: true });
   });
 
   it("saveConfig writes valid JSON", async () => {

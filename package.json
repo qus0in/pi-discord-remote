@@ -1,6 +1,6 @@
 {
   "name": "pi-discord-remote",
-  "version": "0.2.4",
+  "version": "0.2.4-zara.1",
   "type": "module",
   "description": "Control your Pi coding-agent session from Discord — each session gets its own auto-created channel",
   "keywords": [
@@ -24,7 +24,7 @@
   ],
   "pi": {
     "extensions": [
-      "./dist"
+      "./dist/index.js"
     ],
     "image": "https://raw.githubusercontent.com/t2o2/pi-discord-remote/main/assets/banner.jpeg"
   },
@@ -32,8 +32,8 @@
     "build": "tsc",
     "prepublishOnly": "npm run build",
     "check": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "test": "vitest run extensions",
+    "test:watch": "vitest extensions"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -12,7 +12,7 @@
  *
  * Commands:
  *   /pi-discord-remote setup       — interactive setup (token, guildId, categoryId, allowed users)
- *   /pi-discord-remote start       — create channel + connect
+ *   /pi-discord-remote start [channelId] — create a channel or connect to an existing one
  *   /pi-discord-remote stop        — delete channel + disconnect
  *   /pi-discord-remote status      — show connection state
  *   /pi-discord-remote open-config — edit config.json in the editor
@@ -25,6 +25,9 @@ import {
   ChannelType,
   GatewayIntentBits,
   Partials,
+  REST,
+  Routes,
+  type APIChannel,
   type Message,
   type TextChannel,
 } from "discord.js";
@@ -50,15 +53,21 @@ const RECONNECT_MAX_ATTEMPTS = 10;
 
 // ─── Extension ────────────────────────────────────────────────────────────────
 
-export default function (pi: ExtensionAPI) {
-  /** Mutable runtime state — never persisted to disk. */
-  interface RuntimeState {
-    /** The channel ID this session is listening on (created or fallback). */
-    activeChannelId: string | null;
-    /** Channel name at creation time (for display). */
-    sessionChannelName: string | null;
-  }
+// Pi reloads extension modules without a module cache. Hand off only channel state.
+const RELOAD_CHANNEL = Symbol.for("pi-discord-remote.reload-channel");
+interface RuntimeState {
+  activeChannelId: string | null;
+  sessionChannelName: string | null;
+}
+type ChannelHandoff = RuntimeState & { activeChannelId: string };
+const reloadState = globalThis as typeof globalThis & { [RELOAD_CHANNEL]?: ChannelHandoff };
 
+function errorCode(err: unknown): string | number | undefined {
+  const error = err as { code?: string | number; name?: string } | null;
+  return error?.code ?? error?.name;
+}
+
+export default function (pi: ExtensionAPI) {
   let client: Client | null = null;
   let activeConfig: Config | null = null;
   const runtime: RuntimeState = { activeChannelId: null, sessionChannelName: null };
@@ -397,16 +406,32 @@ export default function (pi: ExtensionAPI) {
   async function deleteSessionChannel(
     setStatusFn: (key: string, val: string | undefined) => void,
   ): Promise<void> {
-    if (!client || !runtime.activeChannelId) return;
+    if (!client || !runtime.activeChannelId || !runtime.sessionChannelName) return;
     try {
       const channel = (await client.channels.fetch(runtime.activeChannelId)) as TextChannel | null;
       if (channel) await channel.delete("Pi session ended");
     } catch (err) {
-      console.error("[pi-discord-remote] Failed to delete channel:", err);
+      console.error("[pi-discord-remote] Failed to delete channel:", errorCode(err));
     }
     runtime.activeChannelId = null;
     runtime.sessionChannelName = null;
     setStatusFn("pi-discord-remote", undefined);
+  }
+
+  async function disconnectClient(setStatus: NonNullable<typeof connectSetStatus>, keepChannelId?: string) {
+    isShuttingDown = true;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    reconnectFailed = false;
+    if (runtime.activeChannelId !== keepChannelId) await deleteSessionChannel(setStatus);
+    await client?.destroy().catch(() => {});
+    client = null;
+    activeConfig = null;
+    runtime.activeChannelId = null;
+    runtime.sessionChannelName = null;
+    connectNotify = null;
+    connectSetStatus = null;
+    setStatus("pi-discord-remote", undefined);
   }
 
   // ── Reconnect logic ────────────────────────────────────────────────────────
@@ -419,6 +444,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function scheduleReconnect(): void {
+    if (isShuttingDown) return;
     clearReconnectTimer();
     reconnectAttempt++;
 
@@ -460,6 +486,7 @@ export default function (pi: ExtensionAPI) {
       client = null;
     }
 
+    if (isShuttingDown || !activeConfig) return;
     const cfg = activeConfig;
     const notify = connectNotify ?? ((_m: string, _l: any) => {});
     const setStatus = connectSetStatus ?? ((_k: string, _v: any) => {});
@@ -525,7 +552,7 @@ export default function (pi: ExtensionAPI) {
 
   function buildMessageHandler() {
     return async (message: Message) => {
-      if (!activeConfig) return;
+      if (isShuttingDown || !activeConfig) return;
       if (message.author.bot) return;
       if (message.channelId !== runtime.activeChannelId) return;
 
@@ -548,7 +575,12 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (agentBusy) {
-        await message.reply("⏳ Still processing the previous message — please wait.").catch(() => {});
+        if (activeConfig.reactions !== false) {
+          await message.react("📥").catch(() => {});
+        }
+        pendingReplyChannelId = message.channelId;
+        pendingReplyUserId = message.author.id;
+        pi.sendUserMessage(message.content, { deliverAs: "steer" });
         return;
       }
 
@@ -565,7 +597,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── Session cleanup ───────────────────────────────────────────────────────
 
-  pi.on("session_shutdown", async (event: any) => {
+  pi.on("session_shutdown", async (event) => {
     // Reject any pending question so tool execution doesn't hang
     if (questionRejecter) {
       questionRejecter(new Error("Session shut down"));
@@ -573,22 +605,46 @@ export default function (pi: ExtensionAPI) {
     clearQuestionState();
     clearReconnectTimer();
     isShuttingDown = true;
-    // Don't destroy Discord client on reload — just re-register handlers
-    if (event?.reason === "reload") {
-      isShuttingDown = false;
-      return;
+    if (event.reason === "reload" && runtime.activeChannelId) {
+      reloadState[RELOAD_CHANNEL] = { ...runtime, activeChannelId: runtime.activeChannelId };
     }
     if (client) {
-      await deleteSessionChannel((_k, _v) => {});
+      if (event.reason !== "reload") await deleteSessionChannel(() => {});
       await client.destroy().catch(() => {});
       client = null;
-      activeConfig = null;
-      runtime.activeChannelId = null;
-      runtime.sessionChannelName = null;
     }
+    activeConfig = null;
+    runtime.activeChannelId = null;
+    runtime.sessionChannelName = null;
   });
 
-  // Auto-connect removed — user must run /pi-discord-remote start explicitly.
+  pi.on("session_start", async (event, ctx) => {
+    const previousChannel = reloadState[RELOAD_CHANNEL];
+    delete reloadState[RELOAD_CHANNEL];
+    if (event.reason !== "reload" || !previousChannel) return;
+    let cfg: Config | null = null;
+    try {
+      cfg = await loadConfig();
+      if (!cfg) throw new Error("No Discord config found");
+      await startClient(cfg, ctx.cwd, (msg, level) => ctx.ui.notify(msg, level === "success" ? "info" : level),
+        (key, val) => ctx.ui.setStatus(key, val), previousChannel);
+    } catch {
+      // Only delete channels created by this extension, never configured fallbacks.
+      let cleanupFailed = false;
+      if (previousChannel.sessionChannelName) {
+        try {
+          if (!cfg) throw new Error("No credentials for channel cleanup");
+          await new REST({ timeout: 5_000, retries: 0 }).setToken(cfg.token)
+            .delete(Routes.channel(previousChannel.activeChannelId));
+        } catch (err) {
+          cleanupFailed = errorCode(err) !== 10003; // Unknown Channel: already gone.
+          if (cleanupFailed) console.error("[pi-discord-remote] Reload channel cleanup failed:", errorCode(err));
+        }
+      }
+      const cleanup = cleanupFailed ? ` Remove the old session channel manually (ID: ${previousChannel.activeChannelId}).` : "";
+      ctx.ui.notify(`Discord reconnect after reload failed. Check the config and run /pi-discord-remote start.${cleanup}`, "error");
+    }
+  });
 
   // ── Connect + channel-create helper ──────────────────────────────────────
 
@@ -597,7 +653,19 @@ export default function (pi: ExtensionAPI) {
     cwd: string,
     notifyFn: (msg: string, level: "success" | "error" | "warning" | "info") => void,
     setStatusFn: (key: string, val: string | undefined) => void,
+    previousChannel?: ChannelHandoff,
   ): Promise<void> {
+    // A captured Pi UI context can go stale after session replacement.
+    const notify = notifyFn;
+    const setStatus = setStatusFn;
+    notifyFn = (msg, level) => {
+      try { notify(msg, level); }
+      catch (err) { console.error("[pi-discord-remote] notify skipped (stale ctx):", errorCode(err)); }
+    };
+    setStatusFn = (key, val) => {
+      try { setStatus(key, val); }
+      catch (err) { console.error("[pi-discord-remote] setStatus skipped (stale ctx):", errorCode(err)); }
+    };
     if (client) {
       notifyFn("Already connected to Discord.", "warning");
       return;
@@ -641,10 +709,20 @@ export default function (pi: ExtensionAPI) {
     // ── Await login + ready so we can surface immediate errors ─────────
     // Register the ready listener BEFORE login to avoid a race window
     // where ready fires before the Promise is constructed.
+    let readyTimeout: ReturnType<typeof setTimeout> | undefined;
     const readyPromise = new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("ready timeout (30s)")), 30_000);
+      readyTimeout = setTimeout(() => reject(new Error("ready timeout (30s)")), 30_000);
       client!.once("ready", async (c) => {
-        clearTimeout(timeout);
+        if (isShuttingDown) return;
+        clearTimeout(readyTimeout);
+        if (previousChannel?.activeChannelId) {
+          Object.assign(runtime, previousChannel);
+          const label = runtime.sessionChannelName ?? runtime.activeChannelId;
+          notifyFn(`Discord reconnected → ${label}`, "success");
+          setStatusFn("pi-discord-remote", `🔌 Discord: ${label}`);
+          resolve();
+          return;
+        }
         // Channel creation happens inside this single ready handler
         const channelName = makeChannelName(cwd);
         try {
@@ -677,18 +755,19 @@ export default function (pi: ExtensionAPI) {
 
     try {
       setStatusFn("pi-discord-remote", "🔌 Discord: connecting…");
-      await client.login(cfg.token);
-      await readyPromise;
-    } catch (err: any) {
-      // Initial login failure — clean up and notify immediately
-      console.error("[pi-discord-remote] Initial login failed:", err.message);
+      await Promise.all([client.login(cfg.token), readyPromise]);
+    } catch (err) {
+      isShuttingDown = true;
+      clearReconnectTimer();
+      clearTimeout(readyTimeout);
       await client.destroy().catch(() => {});
       client = null;
       activeConfig = null;
       connectNotify = null;
       connectSetStatus = null;
-      notifyFn(`❌ Failed to connect: ${err.message}`, "error");
       setStatusFn("pi-discord-remote", undefined);
+      if (previousChannel) throw err;
+      notifyFn(`❌ Failed to connect: ${errorCode(err) ?? "unknown error"}`, "error");
     }
   }
 
@@ -1095,12 +1174,34 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify("No config found. Run /pi-discord-remote setup first.", "error");
             return;
           }
-          await startClient(
-            cfg,
-            ctx.cwd,
-            (msg, level) => ctx.ui.notify(msg, level),
-            (key, val) => ctx.ui.setStatus(key, val),
-          );
+          const channelId = parts[1];
+          const notify: NonNullable<typeof connectNotify> = (msg, level) => ctx.ui.notify(msg, level === "success" ? "info" : level);
+          const setStatus: NonNullable<typeof connectSetStatus> = (key, val) => ctx.ui.setStatus(key, val);
+          if (!channelId) {
+            await startClient(cfg, ctx.cwd, notify, setStatus);
+            break;
+          }
+          if (!/^\d{17,20}$/.test(channelId) || parts.length !== 2) {
+            notify("Usage: /pi-discord-remote start <channelId>", "error");
+            return;
+          }
+          try {
+            const channel = await new REST({ timeout: 5_000, retries: 0 }).setToken(cfg.token)
+              .get(Routes.channel(channelId)) as APIChannel;
+            if (channel.type !== ChannelType.GuildText || channel.guild_id !== cfg.guildId) {
+              notify("Select a text channel in the configured Discord server.", "error");
+              return;
+            }
+          } catch {
+            notify("Could not verify the Discord channel. Check its ID and the bot's access.", "error");
+            return;
+          }
+          await disconnectClient(setStatus, channelId);
+          try {
+            await startClient(cfg, ctx.cwd, notify, setStatus, { activeChannelId: channelId, sessionChannelName: null });
+          } catch {
+            notify("Could not connect to the Discord channel. Check the bot configuration and retry.", "error");
+          }
           break;
         }
 
@@ -1110,19 +1211,8 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify("Not connected.", "warning");
             return;
           }
-          isShuttingDown = true;
-          clearReconnectTimer();
-          reconnectAttempt = 0;
-          reconnectFailed = false;
-          await deleteSessionChannel((key, val) => ctx.ui.setStatus(key, val));
-          await client.destroy().catch(() => {});
-          client = null;
-          activeConfig = null;
-          runtime.activeChannelId = null;
-          runtime.sessionChannelName = null;
-          connectNotify = null;
-          connectSetStatus = null;
-          ctx.ui.notify("Disconnected from Discord. Channel deleted.", "info");
+          await disconnectClient((key, val) => ctx.ui.setStatus(key, val));
+          ctx.ui.notify("Disconnected from Discord.", "info");
           break;
         }
 
@@ -1178,7 +1268,7 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(
             [
               "/pi-discord-remote setup       — configure bot token, guild, category",
-              "/pi-discord-remote start       — create channel + connect",
+              "/pi-discord-remote start [channelId] — create a channel or connect to an existing one",
               "/pi-discord-remote stop        — delete channel + disconnect",
               "/pi-discord-remote status      — show connection state",
               "/pi-discord-remote open-config — edit config JSON",

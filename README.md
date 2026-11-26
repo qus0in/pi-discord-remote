@@ -2,6 +2,10 @@
 
 > Control your [Pi](https://pi.dev) coding-agent session from Discord.
 
+**Zarathustra fork (`0.2.4-zara.1`):** Pi loads this checkout as a local package so npm updates cannot overwrite the changes. `/reload` reconnects to the same Discord channel; `/pi-discord-remote start <channelId>` attaches to an existing text channel without deleting it on stop. The fork also carries connection guards and queues incoming messages as steering while Pi is busy.
+
+Build locally with `npm ci && npm run build`. To sync, `git fetch upstream --tags`, then merge the desired upstream release into this branch and rebuild and test (`npm run build && npm test`). Keep the Pi package source pointed at this checkout, not npm.
+
 ![pi-discord-remote demo](demo.gif)
 
 Each time you run `/pi-discord-remote start`, the extension automatically creates a **new Discord text channel** named after your current project + date (e.g. `kaleidoscope-may09`). Messages sent in that channel are injected into Pi as user prompts; Pi's responses are posted back. When you stop, the channel is deleted — keeping your server clean within Discord's channel limit.
