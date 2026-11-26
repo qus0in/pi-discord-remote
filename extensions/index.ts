@@ -13,7 +13,7 @@
  * Commands:
  *   /pi-discord-remote setup       — interactive setup (token, guildId, categoryId, allowed users)
  *   /pi-discord-remote start [channelId] — create a channel or connect to an existing one
- *   /pi-discord-remote stop        — delete channel + disconnect
+ *   /pi-discord-remote stop        — delete session channel (if created by this extension) + disconnect
  *   /pi-discord-remote status      — show connection state
  *   /pi-discord-remote open-config — edit config.json in the editor
  */
@@ -691,16 +691,22 @@ export default function (pi: ExtensionAPI) {
       partials: [Partials.Channel, Partials.Message],
     });
 
-    client.on("messageCreate", buildMessageHandler());
+    const local = client;
+    const cancelled = () => isShuttingDown || client !== local;
+    const onMessage = buildMessageHandler();
+    local.on("messageCreate", (message) => {
+      if (!cancelled()) return onMessage(message);
+    });
 
     // ── Reconnection handling (for post-connect disconnects only) ──────
-    client.on("error", (err) => {
+    local.on("error", (err) => {
+      if (cancelled()) return;
       console.error("[pi-discord-remote] Discord client error:", err);
       setStatusFn("pi-discord-remote", "⚠️ Discord: error");
     });
 
-    client.on("shardDisconnect", () => {
-      if (isShuttingDown) return;
+    local.on("shardDisconnect", () => {
+      if (cancelled()) return;
       console.error("[pi-discord-remote] Discord WebSocket disconnected, starting reconnect…");
       setStatusFn("pi-discord-remote", "🔄 Discord: reconnecting…");
       scheduleReconnect();
@@ -712,9 +718,9 @@ export default function (pi: ExtensionAPI) {
     let readyTimeout: ReturnType<typeof setTimeout> | undefined;
     const readyPromise = new Promise<void>((resolve, reject) => {
       readyTimeout = setTimeout(() => reject(new Error("ready timeout (30s)")), 30_000);
-      client!.once("ready", async (c) => {
-        if (isShuttingDown) return;
+      local.once("ready", async (c) => {
         clearTimeout(readyTimeout);
+        if (cancelled()) return reject(new Error("cancelled"));
         if (previousChannel?.activeChannelId) {
           Object.assign(runtime, previousChannel);
           const label = runtime.sessionChannelName ?? runtime.activeChannelId;
@@ -727,12 +733,19 @@ export default function (pi: ExtensionAPI) {
         const channelName = makeChannelName(cwd);
         try {
           const guild = await c.guilds.fetch(cfg.guildId);
+          if (cancelled()) return reject(new Error("cancelled"));
           const newChannel = await guild.channels.create({
             name: channelName,
             type: ChannelType.GuildText,
             ...(cfg.categoryId ? { parent: cfg.categoryId } : {}),
             topic: `Pi session — ${cwd}`,
           });
+          if (cancelled()) {
+            await newChannel.delete("Pi Discord connection cancelled").catch((err: unknown) => {
+              console.error("[pi-discord-remote] Failed to delete cancelled channel:", errorCode(err));
+            });
+            return reject(new Error("cancelled"));
+          }
           runtime.activeChannelId = newChannel.id;
           runtime.sessionChannelName = channelName;
 
@@ -740,6 +753,7 @@ export default function (pi: ExtensionAPI) {
           notifyFn(`Connected as ${c.user.tag} → #${channelName}`, "success");
           setStatusFn("pi-discord-remote", label);
         } catch (err) {
+          if (cancelled()) return reject(new Error("cancelled"));
           // Channel creation failed — fall back to configured channelId
           console.error("[pi-discord-remote] Could not create channel:", err);
           notifyFn(
@@ -755,17 +769,19 @@ export default function (pi: ExtensionAPI) {
 
     try {
       setStatusFn("pi-discord-remote", "🔌 Discord: connecting…");
-      await Promise.all([client.login(cfg.token), readyPromise]);
+      await Promise.all([local.login(cfg.token), readyPromise]);
     } catch (err) {
-      isShuttingDown = true;
-      clearReconnectTimer();
       clearTimeout(readyTimeout);
-      await client.destroy().catch(() => {});
-      client = null;
-      activeConfig = null;
-      connectNotify = null;
-      connectSetStatus = null;
-      setStatusFn("pi-discord-remote", undefined);
+      if (client === local && !isShuttingDown) {
+        isShuttingDown = true;
+        clearReconnectTimer();
+        client = null;
+        activeConfig = null;
+        connectNotify = null;
+        connectSetStatus = null;
+        setStatusFn("pi-discord-remote", undefined);
+        await local.destroy().catch(() => {});
+      }
       if (previousChannel) throw err;
       notifyFn(`❌ Failed to connect: ${errorCode(err) ?? "unknown error"}`, "error");
     }
@@ -1269,7 +1285,7 @@ export default function (pi: ExtensionAPI) {
             [
               "/pi-discord-remote setup       — configure bot token, guild, category",
               "/pi-discord-remote start [channelId] — create a channel or connect to an existing one",
-              "/pi-discord-remote stop        — delete channel + disconnect",
+              "/pi-discord-remote stop        — delete session channel (if created by this extension) + disconnect",
               "/pi-discord-remote status      — show connection state",
               "/pi-discord-remote open-config — edit config JSON",
             ].join("\n"),

@@ -4,10 +4,15 @@
  */
 
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 
-export const CONFIG_DIR = join(homedir(), ".pi", "agent", "pi-discord-remote");
+const defaultConfigDir = join(homedir(), ".pi", "agent", "pi-discord-remote");
+const override = process.env.PI_DISCORD_REMOTE_CONFIG_DIR;
+export const CONFIG_DIR = override ? resolve(override) : defaultConfigDir;
+if (process.env.VITEST && (!override || CONFIG_DIR === defaultConfigDir)) {
+  throw new Error("Discord config tests require an isolated PI_DISCORD_REMOTE_CONFIG_DIR");
+}
 export const CONFIG_FILE = join(CONFIG_DIR, "config.json");
 
 export interface Config {

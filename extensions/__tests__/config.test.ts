@@ -3,6 +3,18 @@ import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+let tempDir: string;
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "pi-discord-remote-test-"));
+  vi.stubEnv("PI_DISCORD_REMOTE_CONFIG_DIR", tempDir);
+  vi.resetModules();
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.resetModules();
+  await rm(tempDir, { recursive: true, force: true });
+});
+
 // ─── defaultConfigTemplate ────────────────────────────────────────────────────
 
 describe("defaultConfigTemplate", () => {
@@ -43,21 +55,9 @@ describe("defaultConfigTemplate", () => {
 // ─── saveConfig / loadConfig ──────────────────────────────────────────────────
 
 describe("saveConfig + loadConfig", () => {
-  let tempDir: string;
-
-  beforeEach(async () => {
-    tempDir = await mkdtemp(join(tmpdir(), "pi-discord-remote-test-"));
-    vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...await importOriginal<typeof import("node:os")>(),
-      homedir: () => tempDir,
-    }));
-  });
-
-  afterEach(async () => {
-    vi.doUnmock("node:os");
-    vi.resetModules();
-    await rm(tempDir, { recursive: true, force: true });
+  it("refuses the real config directory in tests", async () => {
+    vi.stubEnv("PI_DISCORD_REMOTE_CONFIG_DIR", "");
+    await expect(import("../config.js")).rejects.toThrow("require an isolated");
   });
 
   it("saveConfig writes valid JSON", async () => {
