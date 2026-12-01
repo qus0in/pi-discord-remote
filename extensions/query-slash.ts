@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import {
-  ApplicationCommandType, Events, MessageFlags,
-  type ApplicationCommandDataResolvable, type Client, type Interaction, type InteractionEditReplyOptions,
+  ApplicationCommandType, Events, MessageFlags, Routes,
+  type APIApplicationCommand, type Client, type Interaction, type InteractionEditReplyOptions, type REST,
 } from "discord.js";
 
 const queries = {
@@ -13,14 +13,32 @@ const queries = {
 type QueryName = keyof typeof queries;
 const queryNames = Object.keys(queries) as QueryName[];
 
-// Plan only: Discord's create endpoint is an upsert, not create-if-absent.
-// Leave all existing commands alone. Any future writer must serialize registration
-// against other writers and use a fresh guild snapshot; never bulk overwrite.
+// Discord's POST is an upsert, not create-if-absent. Always use fresh snapshots
+// and serialize registration with other writers; never bulk overwrite.
 export function planMissingGuildQueryCommands(
   existing: readonly { name: string; type: number }[],
-): ApplicationCommandDataResolvable[] {
+): { name: QueryName; type: ApplicationCommandType.ChatInput; description: string }[] {
   return queryNames.filter(name => !existing.some(cmd => cmd.name === name && cmd.type === ApplicationCommandType.ChatInput))
     .map(name => ({ name, type: ApplicationCommandType.ChatInput, description: queries[name].description }));
+}
+
+// Caller must hold the registration lock; external command writers must be paused.
+export async function registerGuildQueryCommand(
+  rest: Pick<REST, "get" | "post">, applicationId: string, guildId: string, name: string,
+  isCurrent: () => boolean,
+): Promise<string | null> {
+  if (!Object.hasOwn(queries, name)) throw new Error("Unknown query command");
+  const route = Routes.applicationGuildCommands(applicationId, guildId);
+  const global = await rest.get(Routes.applicationCommands(applicationId)) as APIApplicationCommand[];
+  const guild = await rest.get(route) as APIApplicationCommand[];
+  const missing = planMissingGuildQueryCommands([...global, ...guild]).find(command => command.name === name);
+  if (!missing) return null;
+  if (!isCurrent()) throw new Error("Discord connection changed");
+  const created = await rest.post(route, { body: missing }) as APIApplicationCommand;
+  if (created.name !== name || created.type !== missing.type || !/^\d{17,20}$/.test(created.id)) {
+    throw new Error("Unexpected Discord command result");
+  }
+  return created.id;
 }
 
 const maxOutputBytes = 512 * 1024;
@@ -82,7 +100,8 @@ export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_00
   async function handle(interaction: Interaction, attachedGeneration: number) {
     if (!interaction.isChatInputCommand() || !Object.hasOwn(queries, interaction.commandName)) return;
     const name = interaction.commandName as QueryName;
-    const ownsCommand = (cfg: Access | null) => cfg?.commandIds[name] === interaction.commandId;
+    const ownsCommand = (cfg: Access | null) => !!cfg && cfg.guildId === interaction.commandGuildId &&
+      cfg.commandIds[name] === interaction.commandId;
     const allowed = (cfg: Access | null) => !!cfg?.guildId && cfg.guildId === interaction.guildId &&
       !!cfg.channelId && cfg.channelId === interaction.channelId && !interaction.user.bot &&
       cfg.allowedUserIds?.includes(interaction.user.id) === true && interaction.options.data.length === 0;

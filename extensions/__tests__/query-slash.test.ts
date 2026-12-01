@@ -2,9 +2,9 @@ import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ApplicationCommandType, Events, MessageFlags, type Client } from "discord.js";
+import { ApplicationCommandType, Events, MessageFlags, Routes, type Client } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
-import { createQuerySlash, planMissingGuildQueryCommands } from "../query-slash.js";
+import { createQuerySlash, planMissingGuildQueryCommands, registerGuildQueryCommand } from "../query-slash.js";
 
 const root = "/synthetic/harness";
 const access = {
@@ -15,7 +15,7 @@ const runner = () => vi.fn(async (_file: string, args: readonly string[], _cwd: 
 function interaction(commandName: keyof typeof access.commandIds = "usage", overrides: Record<string, unknown> = {}) {
   return {
     id: "interaction", guildId: "guild", channelId: "active", user: { id: "operator", bot: false },
-    commandName, commandId: access.commandIds[commandName], options: { data: [] }, isChatInputCommand: () => true,
+    commandName, commandGuildId: "guild", commandId: access.commandIds[commandName], options: { data: [] }, isChatInputCommand: () => true,
     deferReply: vi.fn(async () => {}), editReply: vi.fn(async (_reply: unknown) => {}), ...overrides,
   };
 }
@@ -61,7 +61,7 @@ describe("Discord query slash", () => {
 
   it("fails closed without an allow-list and ignores commands owned elsewhere", async () => {
     const { emit, run } = setup({ access: () => ({ ...access, allowedUserIds: undefined }) });
-    const unrelated = interaction("usage", { commandId: "preexisting-global-id" });
+    const unrelated = interaction("usage", { commandGuildId: null });
     const denied = interaction();
     emit(unrelated);
     emit(denied);
@@ -159,6 +159,36 @@ describe("Discord query slash", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it.each(["usage", "role", "agents"])("POSTs just one missing guild command: %s", async name => {
+    const resultId = "12345678901234567";
+    const rest = { get: vi.fn().mockResolvedValue([]), post: vi.fn().mockResolvedValue({
+      id: resultId, name, type: ApplicationCommandType.ChatInput,
+    }) };
+    const route = Routes.applicationGuildCommands("app", "guild");
+    await expect(registerGuildQueryCommand(rest, "app", "guild", name, () => true)).resolves.toBe(resultId);
+    expect(rest.get.mock.calls).toEqual([[Routes.applicationCommands("app")], [route]]);
+    expect(rest.post).toHaveBeenCalledExactlyOnceWith(route, { body: {
+      name, type: ApplicationCommandType.ChatInput, description: expect.any(String),
+    } });
+  });
+
+  it.each([0, 1])("leaves existing commands untouched (scope %d)", async scope => {
+    const get = vi.fn().mockResolvedValue([]);
+    get.mockResolvedValueOnce(scope === 0 ? [{ name: "usage", type: ApplicationCommandType.ChatInput }] : []);
+    get.mockResolvedValueOnce(scope === 1 ? [{ name: "usage", type: ApplicationCommandType.ChatInput }] : []);
+    const post = vi.fn();
+    await expect(registerGuildQueryCommand({ get, post }, "app", "guild", "usage", () => true)).resolves.toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not POST after connection changes or an invalid name", async () => {
+    const rest = { get: vi.fn().mockResolvedValue([]), post: vi.fn() };
+    await expect(registerGuildQueryCommand(rest, "app", "guild", "agents", () => false)).rejects.toThrow();
+    await expect(registerGuildQueryCommand(rest, "app", "guild", "constructor", () => true)).rejects.toThrow();
+    expect(rest.get).toHaveBeenCalledTimes(2);
+    expect(rest.post).not.toHaveBeenCalled();
   });
 
   it("plans only missing guild chat input names without overwriting existing commands", () => {
