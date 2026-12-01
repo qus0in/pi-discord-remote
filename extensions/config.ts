@@ -27,6 +27,11 @@ export interface Config {
   channelId?: string;
   /** Optional allow-list of Discord user IDs. Empty = allow everyone. */
   allowedUserIds?: string[];
+  /** Opt-in read-only Discord slash queries. IDs must belong to this bot and guild. */
+  queries?: {
+    harnessRoot: string;
+    commandIds: Partial<Record<"usage" | "role" | "agents", string>>;
+  };
   /** React with emoji while processing (default: true) */
   reactions?: boolean;
   /** Also send tool responses (output/results) after each tool call (default: false) */
