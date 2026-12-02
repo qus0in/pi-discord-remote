@@ -62,6 +62,8 @@ For CI or headless setups, you can skip `setup` entirely and set these env vars:
 
 `/usage`, `/role`, and `/agents` use the harness `notify.sh` in `--no-send` mode and reply privately to the caller. They require an explicit `allowedUserIds` list (empty denies all queries), the active session channel, and the configured guild and command IDs.
 
+To let **everyone** in the active channel run these three read-only queries, set `queries.allowAllUsers: true` in `config.json` and reconnect or reload. This opt-in skips only the query allow-list: the guild, active-channel, non-bot and command-ID checks still apply, and `allowedUserIds` keeps its meaning for every other command and for messages.
+
 With a **test bot and guild**, connect the extension, then run `/pi-discord-remote register-query <usage|role|agents>` in Pi for each desired command. This skips names already present globally or in the guild and posts one guild command at a time; it never bulk overwrites. Discord POST is an upsert, so pause other command writers for the bot before registration. If registration is not confirmed, inspect Discord before retrying. Start, reload and reconnect never register commands.
 
 In `config.json`, set `queries.harnessRoot` to the absolute path of the trusted Zarathustra checkout and `queries.commandIds` to a map of the desired command names to their returned IDs (strings). Reconnect or reload to read the new config. Do not copy IDs from unrelated commands.

@@ -77,6 +77,8 @@ type Access = {
   guildId: string;
   channelId: string | null;
   allowedUserIds?: readonly string[];
+  // Opt-in only (config queries.allowAllUsers): skip the allow-list above. Every other check still applies.
+  allowAllUsers?: boolean;
   // IDs owned by this feature (guild registrations), never inferred from name alone.
   commandIds: Readonly<Partial<Record<QueryName, string>>>;
 };
@@ -104,7 +106,8 @@ export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_00
       cfg.commandIds[name] === interaction.commandId;
     const allowed = (cfg: Access | null) => !!cfg?.guildId && cfg.guildId === interaction.guildId &&
       !!cfg.channelId && cfg.channelId === interaction.channelId && !interaction.user.bot &&
-      cfg.allowedUserIds?.includes(interaction.user.id) === true && interaction.options.data.length === 0;
+      (cfg.allowAllUsers === true || cfg.allowedUserIds?.includes(interaction.user.id) === true) &&
+      interaction.options.data.length === 0;
     const cfg = access();
     if (!ownsCommand(cfg) || interaction.deferred || interaction.replied) return;
     const now = Date.now();

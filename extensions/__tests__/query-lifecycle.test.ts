@@ -111,3 +111,42 @@ it("uses the same client for queries, registers only on demand, and replaces the
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("wires queries.allowAllUsers so members outside the allow-list are served while bots stay denied", async () => {
+  const root = await mkdtemp(join(tmpdir(), "discord-query-open-"));
+  const handlers = new Map<string, (event: { reason: string }) => Promise<void>>();
+  let run!: (command: string, ctx: unknown) => Promise<void>;
+  discordRemote(new Proxy({
+    on: (event: string, handler: (event: { reason: string }) => Promise<void>) => handlers.set(event, handler),
+    registerCommand: (_: string, spec: { handler: typeof run }) => { run = spec.handler; },
+  }, { get: (target, key) => Reflect.get(target, key) ?? (() => {}) }) as unknown as Parameters<typeof discordRemote>[0]);
+  const ctx = { cwd: "/untrusted/session", ui: { notify: vi.fn(), setStatus() {} } };
+  try {
+    await mkdir(join(root, ".pi", "scripts"), { recursive: true });
+    await writeFile(join(root, ".pi", "scripts", "notify.sh"), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
+    fixture.load.mockResolvedValue({
+      token: "fixture-token", guildId: fixture.guild, allowedUserIds: ["operator"],
+      queries: { harnessRoot: root, commandIds: { usage: fixture.command }, allowAllUsers: true },
+    });
+    fixture.get.mockResolvedValueOnce({ type: 0, guild_id: fixture.guild }).mockResolvedValue([]);
+    fixture.send.mockClear(); // shared module mock: counts carry over from the previous test's stop/shutdown
+    await run(`start ${fixture.channel}`, ctx);
+    const client: EventEmitter = fixture.clients.at(-1)!;
+    const stranger = slash("stranger", "stranger");
+    client.emit(Events.InteractionCreate, stranger);
+    await vi.waitFor(() => expect(stranger.editReply).toHaveBeenCalledExactlyOnceWith({
+      content: "usage\n--fresh\n--no-send", allowedMentions: { parse: [] },
+    }));
+    const bot = slash("bot", "stranger");
+    bot.user.bot = true;
+    client.emit(Events.InteractionCreate, bot);
+    await vi.waitFor(() => expect(bot.editReply).toHaveBeenCalledExactlyOnceWith({
+      content: "이 명령을 사용할 권한이 없습니다.", allowedMentions: { parse: [] },
+    }));
+    expect(fixture.send).not.toHaveBeenCalled();
+    await run("stop", ctx);
+  } finally {
+    await handlers.get("session_shutdown")?.({ reason: "quit" });
+    await rm(root, { recursive: true, force: true });
+  }
+});

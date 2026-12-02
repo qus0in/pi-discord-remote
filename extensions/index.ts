@@ -119,6 +119,7 @@ export default function (pi: ExtensionAPI) {
             guildId: cfg.guildId,
             channelId: runtime.activeChannelId,
             allowedUserIds: Array.isArray(cfg.allowedUserIds) ? cfg.allowedUserIds : undefined,
+            allowAllUsers: settings.allowAllUsers === true,
             commandIds: settings.commandIds ?? {},
           } : null,
         })

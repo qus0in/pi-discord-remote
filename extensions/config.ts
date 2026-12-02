@@ -31,6 +31,8 @@ export interface Config {
   queries?: {
     harnessRoot: string;
     commandIds: Partial<Record<"usage" | "role" | "agents", string>>;
+    /** Opt-in: the three read-only queries ignore `allowedUserIds` (guild, active channel, non-bot and command-ID checks still apply). Default false. */
+    allowAllUsers?: boolean;
   };
   /** React with emoji while processing (default: true) */
   reactions?: boolean;
