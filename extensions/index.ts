@@ -115,12 +115,13 @@ export default function (pi: ExtensionAPI) {
     querySlash = typeof settings?.harnessRoot === "string" && isAbsolute(settings.harnessRoot)
       ? createQuerySlash({
           trustedHarnessRoot: settings.harnessRoot,
+          // Static snapshot from the config: ownership must stay checkable while the client is not ready.
+          ownership: { guildId: cfg.guildId, commandIds: settings.commandIds ?? {} },
           access: () => !isShuttingDown && client?.isReady() && activeConfig === cfg ? {
             guildId: cfg.guildId,
             channelId: runtime.activeChannelId,
             allowedUserIds: Array.isArray(cfg.allowedUserIds) ? cfg.allowedUserIds : undefined,
             allowAllUsers: settings.allowAllUsers === true,
-            commandIds: settings.commandIds ?? {},
           } : null,
         })
       : undefined;

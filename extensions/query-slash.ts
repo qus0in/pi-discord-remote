@@ -79,7 +79,13 @@ type Access = {
   allowedUserIds?: readonly string[];
   // Opt-in only (config queries.allowAllUsers): skip the allow-list above. Every other check still applies.
   allowAllUsers?: boolean;
-  // IDs owned by this feature (guild registrations), never inferred from name alone.
+};
+
+// Config-derived ownership of the guild registrations. Static on purpose: it stays
+// checkable while the Discord client is not ready, so a dropped interaction can still
+// be answered instead of looking like an outage. Never inferred from the command name.
+type Ownership = {
+  guildId: string;
   commandIds: Readonly<Partial<Record<QueryName, string>>>;
 };
 
@@ -87,11 +93,34 @@ type QueryOptions = {
   // Supplied by the local operator/integration, never by the interaction or session cwd.
   trustedHarnessRoot: string;
   access: () => Access | null;
+  ownership: Ownership;
   timeoutMs?: number;
   run?: NotifyRunner;
 };
 
-export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_000, run = runNotify }: QueryOptions) {
+// Every refusal is a fixed sentence: no user, guild, channel or token values.
+// An owned command always answers — an ephemeral acknowledgement inside Discord's 3s window,
+// then exactly one private refusal or the query result. Silence is reserved for commands we do not own,
+// so an unanswered command always means the handler is not running, never a hidden access check.
+function refusalReason(access: Access | null, interaction: {
+  guildId: string | null;
+  channelId: string | null;
+  user: { id: string; bot: boolean };
+  options: { data: readonly unknown[] };
+}): string | null {
+  if (!access) return "Discord 세션이 연결되지 않았습니다.";
+  if (access.guildId !== interaction.guildId) return "세션이 연결된 서버에서만 사용할 수 있습니다.";
+  if (!access.channelId) return "세션에 연결된 채널이 없습니다.";
+  if (access.channelId !== interaction.channelId) return "세션에 연결된 채널에서만 사용할 수 있습니다.";
+  if (interaction.user.bot) return "이 명령을 사용할 권한이 없습니다.";
+  if (access.allowAllUsers !== true && access.allowedUserIds?.includes(interaction.user.id) !== true) {
+    return "이 명령을 사용할 권한이 없습니다.";
+  }
+  if (interaction.options.data.length !== 0) return "이 명령은 옵션 없이 실행해야 합니다.";
+  return null;
+}
+
+export function createQuerySlash({ trustedHarnessRoot, access, ownership, timeoutMs = 25_000, run = runNotify }: QueryOptions) {
   if (!isAbsolute(trustedHarnessRoot)) throw new Error("Trusted harness root must be absolute");
   const file = join(trustedHarnessRoot, ".pi", "scripts", "notify.sh");
   const seen = new Map<string, number>();
@@ -102,14 +131,11 @@ export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_00
   async function handle(interaction: Interaction, attachedGeneration: number) {
     if (!interaction.isChatInputCommand() || !Object.hasOwn(queries, interaction.commandName)) return;
     const name = interaction.commandName as QueryName;
-    const ownsCommand = (cfg: Access | null) => !!cfg && cfg.guildId === interaction.commandGuildId &&
-      cfg.commandIds[name] === interaction.commandId;
-    const allowed = (cfg: Access | null) => !!cfg?.guildId && cfg.guildId === interaction.guildId &&
-      !!cfg.channelId && cfg.channelId === interaction.channelId && !interaction.user.bot &&
-      (cfg.allowAllUsers === true || cfg.allowedUserIds?.includes(interaction.user.id) === true) &&
-      interaction.options.data.length === 0;
-    const cfg = access();
-    if (!ownsCommand(cfg) || interaction.deferred || interaction.replied) return;
+    // Ownership is the registered ID in our guild. Commands registered elsewhere stay ignored,
+    // never answered by name alone.
+    const ownsCommand = () => !!ownership.guildId && ownership.guildId === interaction.commandGuildId &&
+      ownership.commandIds[name] === interaction.commandId;
+    if (!ownsCommand() || interaction.deferred || interaction.replied) return;
     const now = Date.now();
     for (const [id, expiry] of seen) {
       if (expiry > now) break;
@@ -118,14 +144,16 @@ export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_00
     if (seen.has(interaction.id)) return;
     seen.set(interaction.id, now + duplicateWindowMs);
 
+    // Acknowledge inside Discord's 3s window first; the reason or the result follows as one edit.
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const denied = { content: "이 명령을 사용할 권한이 없습니다.", allowedMentions: noMentions };
-    const stillAllowed = () => {
-      const latest = access();
-      return attachedGeneration === generation && ownsCommand(latest) && allowed(latest);
+    const stillAllowed = () => attachedGeneration === generation && ownsCommand() &&
+      refusalReason(access(), interaction) === null;
+    const refuse = async (reason: string) => {
+      await interaction.editReply({ content: reason, allowedMentions: noMentions });
     };
-    if (!allowed(cfg) || !stillAllowed()) {
-      await interaction.editReply(denied);
+    const first = refusalReason(access(), interaction);
+    if (first) {
+      await refuse(first);
       return;
     }
 
@@ -160,7 +188,12 @@ export function createQuerySlash({ trustedHarnessRoot, access, timeoutMs = 25_00
     } finally {
       clearTimeout(timer);
     }
-    await interaction.editReply(stillAllowed() ? reply : denied);
+    if (stillAllowed()) {
+      await interaction.editReply(reply);
+      return;
+    }
+    // Access changed mid-flight: one refusal, never the in-flight output.
+    await refuse(refusalReason(access(), interaction) ?? "이 명령을 사용할 수 없습니다.");
   }
 
   function onInteraction(interaction: Interaction) {
