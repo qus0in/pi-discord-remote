@@ -70,6 +70,49 @@ describe("Discord query slash", () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  const openAccess = { ...access, allowedUserIds: undefined, allowAllUsers: true };
+  const stranger = { user: { id: "stranger", bot: false } };
+
+  it("serves any member only under the allowAllUsers opt-in, even without an allow-list", async () => {
+    const { emit, run } = setup({ access: () => openAccess });
+    const i = interaction("usage", stranger);
+    emit(i);
+    await result(i, "usage");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { channelId: "other" }, { guildId: "other" }, { guildId: null },
+    { user: { id: "stranger", bot: true } },
+    { options: { data: [{ name: "args", value: "fixture" }] } },
+  ])("keeps guild, channel, bot and option checks under the allowAllUsers opt-in: %j", async overrides => {
+    const { emit, run } = setup({ access: () => openAccess });
+    const i = interaction("usage", { ...stranger, ...overrides });
+    emit(i);
+    await result(i, "이 명령을 사용할 권한이 없습니다.");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("still ignores commands owned elsewhere under the allowAllUsers opt-in", async () => {
+    const { emit, run } = setup({ access: () => openAccess });
+    const foreign = interaction("usage", { ...stranger, commandId: "foreign-id" });
+    const elsewhere = interaction("usage", { ...stranger, commandGuildId: "other" });
+    emit(foreign);
+    emit(elsewhere);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(foreign.deferReply).not.toHaveBeenCalled();
+    expect(elsewhere.deferReply).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, false])("stays fail-closed without an allow-list when allowAllUsers is %s", async allowAllUsers => {
+    const { emit, run } = setup({ access: () => ({ ...access, allowedUserIds: undefined, allowAllUsers }) });
+    const i = interaction();
+    emit(i);
+    await result(i, "이 명령을 사용할 권한이 없습니다.");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("deduplicates delivery before acknowledgement and across reconnect", async () => {
     const { client, controller, emit, run } = setup();
     controller.attach(client as Client);
