@@ -47,6 +47,28 @@ export async function registerGuildQueryCommand(
 const maxOutputBytes = 512 * 1024;
 const duplicateWindowMs = 15 * 60_000;
 const noMentions = { parse: [] as [] };
+// Discord's per-message body limit.
+const maxBodyChars = 2000;
+
+// A query answer that outgrows one message is split on its blank-line blocks (one block per role or
+// section) so nothing is dropped; a single oversized block is cut at the limit as a last resort.
+export function splitMessageBodies(output: string): string[] {
+  const chunks: string[] = [];
+  let current = "";
+  for (const block of output.split(/\n{2,}/)) {
+    for (const part of block.match(new RegExp(`[\\s\\S]{1,${maxBodyChars}}`, "g")) ?? [block]) {
+      const candidate = current ? `${current}\n\n${part}` : part;
+      if (candidate.length <= maxBodyChars) {
+        current = candidate;
+        continue;
+      }
+      if (current) chunks.push(current);
+      current = part;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
 
 type NotifyRunner = (file: string, args: readonly string[], cwd: string, signal: AbortSignal) => Promise<string>;
 
@@ -194,6 +216,8 @@ export function createQuerySlash({ trustedHarnessRoot, access, ownership: initia
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       let reply: InteractionEditReplyOptions;
+      // Extra private messages sent after the edited reply (/role only).
+      let followUps: string[] = [];
       try {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -213,10 +237,15 @@ export function createQuerySlash({ trustedHarnessRoot, access, ownership: initia
           return parts.join("\n\n");
         };
         const output = await Promise.race([deadline, collect()]);
-        reply = output.length <= 2000 ? { content: output, allowedMentions: noMentions } : {
-          content: "전체 조회 결과를 첨부했습니다.", allowedMentions: noMentions,
-          files: [{ attachment: Buffer.from(output, "utf8"), name: `${name}.txt` }],
-        };
+        // /role answers in the body: an attached file hides the role inventory the operator asked for,
+        // so it is split on role blocks and sent as private follow-ups instead.
+        const bodies = name === "role" ? splitMessageBodies(output) : [];
+        followUps = bodies.slice(1);
+        reply = name === "role" ? { content: bodies[0] ?? "", allowedMentions: noMentions }
+          : output.length <= maxBodyChars ? { content: output, allowedMentions: noMentions } : {
+            content: "전체 조회 결과를 첨부했습니다.", allowedMentions: noMentions,
+            files: [{ attachment: Buffer.from(output, "utf8"), name: `${name}.txt` }],
+          };
       } catch {
         reply = { content: controller.signal.aborted ? "조회 시간이 초과되었습니다." : "조회에 실패했습니다.", allowedMentions: noMentions };
       } finally {
@@ -224,6 +253,11 @@ export function createQuerySlash({ trustedHarnessRoot, access, ownership: initia
       }
       if (stillAllowed()) {
         await interaction.editReply(reply);
+        for (const content of followUps) {
+          // Access can change mid-flight: never deliver the rest of a result to a revoked caller.
+          if (!stillAllowed()) return;
+          await interaction.followUp({ content, allowedMentions: noMentions, flags: MessageFlags.Ephemeral });
+        }
         return;
       }
       // Access changed mid-flight: one refusal, never the in-flight output.
