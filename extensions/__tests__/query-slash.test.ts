@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createQuerySlash, planMissingGuildQueryCommands, registerGuildQueryCommand } from "../query-slash.js";
 
 const root = "/synthetic/harness";
-const ownership = { guildId: "guild", commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id" } };
+const ownership = { guildId: "guild", commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id", report: "report-id" } };
 const access = { guildId: "guild", channelId: "active", allowedUserIds: ["operator"] };
 const runner = () => vi.fn(async (_file: string, args: readonly string[], _cwd: string, _signal: AbortSignal) => args[0] ?? "");
 function interaction(commandName: keyof typeof ownership.commandIds = "usage", overrides: Record<string, unknown> = {}) {
@@ -30,8 +30,9 @@ const result = (i: ReturnType<typeof interaction>, content: string) =>
 describe("Discord query slash", () => {
   it.each([
     ["usage", [["usage", "--fresh", "--no-send"]], "usage"],
-    ["role", [["role-inventory", "--no-send"], ["tier", "--no-send"]], "role-inventory\n\ntier"],
-    ["agents", [["status", "--no-send"]], "status"],
+    ["role", [["tier", "--no-send", "--brief"]], "tier"],
+    ["agents", [["status", "--no-send", "--brief"]], "status"],
+    ["report", [["report-brief", "--no-send"]], "report-brief"],
   ] as const)("runs only fixed %s arguments after ephemeral acknowledgement", async (name, args, output) => {
     const { emit, run } = setup();
     const i = interaction(name);
@@ -202,7 +203,7 @@ describe("Discord query slash", () => {
   });
 
   it("hides internal failures and sends no partial /role result", async () => {
-    const run = runner().mockResolvedValueOnce("inventory").mockRejectedValueOnce(new Error("private stderr"));
+    const run = runner().mockRejectedValueOnce(new Error("private stderr"));
     const { emit } = setup({ run });
     const i = interaction("role");
     emit(i);
@@ -289,10 +290,12 @@ describe("Discord query slash", () => {
     expect(plan).toEqual([
       { name: "role", type: ApplicationCommandType.ChatInput, description: "역할 등록 및 추천 조회" },
       { name: "agents", type: ApplicationCommandType.ChatInput, description: "에이전트 현황 조회" },
+      { name: "report", type: ApplicationCommandType.ChatInput, description: "전체 상황 요약" },
     ]);
     expect(planMissingGuildQueryCommands([...existing,
       { name: "role", type: ApplicationCommandType.ChatInput },
       { name: "agents", type: ApplicationCommandType.ChatInput },
+      { name: "report", type: ApplicationCommandType.ChatInput },
     ])).toEqual([]);
   });
 });
