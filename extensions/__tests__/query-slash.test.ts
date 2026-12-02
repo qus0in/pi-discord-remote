@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApplicationCommandType, Events, MessageFlags, Routes, type Client } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
-import { createQuerySlash, planMissingGuildQueryCommands, registerGuildQueryCommand } from "../query-slash.js";
+import { createQuerySlash, planMissingGuildQueryCommands, registerGuildQueryCommand, splitMessageBodies } from "../query-slash.js";
 
 const root = "/synthetic/harness";
 const ownership = { guildId: "guild", commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id", report: "report-id" } };
@@ -14,7 +14,8 @@ function interaction(commandName: keyof typeof ownership.commandIds = "usage", o
   return {
     id: "interaction", guildId: "guild", channelId: "active", user: { id: "operator", bot: false },
     commandName, commandGuildId: "guild", commandId: ownership.commandIds[commandName], options: { data: [] }, isChatInputCommand: () => true,
-    deferReply: vi.fn(async () => {}), editReply: vi.fn(async (_reply: unknown) => {}), ...overrides,
+    deferReply: vi.fn(async () => {}), editReply: vi.fn(async (_reply: unknown) => {}),
+    followUp: vi.fn(async (_reply: unknown) => {}), ...overrides,
   };
 }
 function setup(options: Partial<Parameters<typeof createQuerySlash>[0]> = {}) {
@@ -273,6 +274,39 @@ describe("Discord query slash", () => {
     await new Promise(resolve => setImmediate(resolve));
     expect(run).toHaveBeenCalledTimes(1);
     expect(i.editReply).toHaveBeenCalledTimes(1);
+  });
+
+  // The operator asked for the role inventory itself, not an attachment: long /role output is split
+  // on its role blocks into private follow-ups so nothing is hidden behind a file.
+  it("answers a long /role inventory in the body, split on role blocks and never attached", async () => {
+    const blocks = Array.from({ length: 12 }, (_unused, index) => `## 역할 ${index}\n${"가".repeat(180)}`);
+    const text = blocks.join("\n\n");
+    expect(text.length).toBeGreaterThan(2000);
+    const { emit } = setup({ run: runner().mockResolvedValue(text) });
+    const i = interaction("role");
+    emit(i);
+    await vi.waitFor(() => expect(i.editReply).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(i.editReply.mock.calls.length + i.followUp.mock.calls.length).toBeGreaterThanOrEqual(2));
+    const bodies = [
+      (i.editReply.mock.calls[0]?.[0] as { content: string; files?: unknown }).content,
+      ...i.followUp.mock.calls.map(([reply]) => (reply as { content: string }).content),
+    ];
+    // No content is dropped and no message exceeds Discord's body limit.
+    expect(bodies.join("\n\n")).toBe(text);
+    for (const body of bodies) expect(body.length).toBeLessThanOrEqual(2000);
+    expect(i.editReply.mock.calls[0]?.[0]).toEqual({ content: bodies[0], allowedMentions: { parse: [] } });
+    expect(i.followUp.mock.calls.map(([reply]) => reply)).toEqual(bodies.slice(1).map(content => ({
+      content, allowedMentions: { parse: [] }, flags: MessageFlags.Ephemeral,
+    })));
+  });
+
+  it("keeps short /role output and every other query reply shape unchanged", async () => {
+    const { emit } = setup({ run: runner().mockResolvedValue("tier") });
+    const i = interaction("role");
+    emit(i);
+    await result(i, "tier");
+    expect(i.followUp).not.toHaveBeenCalled();
+    expect(splitMessageBodies("tier")).toEqual(["tier"]);
   });
 
   it("attaches long output in the original reply without writing a file", async () => {
