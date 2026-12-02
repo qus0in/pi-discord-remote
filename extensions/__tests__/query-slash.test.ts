@@ -90,6 +90,8 @@ describe("Discord query slash", () => {
 
   it("still ignores unowned commands even while the client is not ready", async () => {
     const { emit, run } = setup({ access: () => null });
+    const refreshOwnership = vi.fn(async () => ownership);
+    const { emit: emitWithRefresh } = setup({ access: () => null, refreshOwnership });
     const foreignId = interaction("usage", { commandId: "foreign-id" });
     const foreignGuild = interaction("usage", { commandGuildId: "other" });
     const foreignName = interaction("usage", { commandName: "deploy" });
@@ -98,12 +100,61 @@ describe("Discord query slash", () => {
     emit(foreignGuild);
     emit(foreignName);
     emit(dm);
+    const refreshedForeign = interaction("usage", { commandId: "foreign-id" });
+    emitWithRefresh(refreshedForeign);
     await new Promise(resolve => setImmediate(resolve));
-    for (const i of [foreignId, foreignGuild, foreignName, dm]) {
+    for (const i of [foreignId, foreignGuild, foreignName, dm, refreshedForeign]) {
       expect(i.deferReply).not.toHaveBeenCalled();
       expect(i.editReply).not.toHaveBeenCalled();
     }
+    // A re-read only happens for a known query name that the snapshot does not own.
+    expect(refreshOwnership).toHaveBeenCalledTimes(1);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  // Registering a command while the bot runs only changes the config file; the snapshot must not
+  // swallow the interaction (that looked exactly like an outage: /report stayed silent).
+  it("answers a command added to the config after the snapshot was taken", async () => {
+    const staleOwnership = { guildId: "guild", commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id" } };
+    const refreshOwnership = vi.fn(async () => ownership);
+    const { emit, run } = setup({ ownership: staleOwnership, refreshOwnership });
+    const i = interaction("report");
+    emit(i);
+    await result(i, "report-brief");
+    expect(refreshOwnership).toHaveBeenCalledTimes(1);
+    expect(i.deferReply).toHaveBeenCalledExactlyOnceWith({ flags: MessageFlags.Ephemeral });
+    expect(run).toHaveBeenCalledTimes(1);
+
+    // The refreshed snapshot is kept: a second interaction needs no further config read.
+    const again = interaction("report", { id: "again" });
+    emit(again);
+    await result(again, "report-brief");
+    expect(refreshOwnership).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a re-read snapshot from another guild or an unreadable config", async () => {
+    const staleOwnership = { guildId: "guild", commandIds: { usage: "usage-id" } };
+    const elsewhere = interaction("report");
+    const unreadable = interaction("report", { id: "unreadable" });
+    const { emit } = setup({ ownership: staleOwnership, refreshOwnership: vi.fn(async () => ({ guildId: "other", commandIds: ownership.commandIds })) });
+    emit(elsewhere);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(elsewhere.deferReply).not.toHaveBeenCalled();
+    const failing = setup({ ownership: staleOwnership, refreshOwnership: vi.fn(async () => { throw new Error("private path"); }) });
+    failing.emit(unreadable);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(unreadable.deferReply).not.toHaveBeenCalled();
+    expect(unreadable.editReply).not.toHaveBeenCalled();
+  });
+
+  it("answers one private failure instead of staying silent when the handler throws", async () => {
+    // A throwing access check rejects handle() after the acknowledgement: without the guard the
+    // interaction stays unanswered, which is indistinguishable from a dead extension.
+    const { emit } = setup({ access: () => { throw new Error("private stderr"); } });
+    const i = interaction("report");
+    emit(i);
+    await result(i, "조회에 실패했습니다.");
+    expect(i.deferReply).toHaveBeenCalledExactlyOnceWith({ flags: MessageFlags.Ephemeral });
   });
 
   it("fails closed without an allow-list and ignores commands owned elsewhere", async () => {

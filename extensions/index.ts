@@ -115,8 +115,14 @@ export default function (pi: ExtensionAPI) {
     querySlash = typeof settings?.harnessRoot === "string" && isAbsolute(settings.harnessRoot)
       ? createQuerySlash({
           trustedHarnessRoot: settings.harnessRoot,
-          // Static snapshot from the config: ownership must stay checkable while the client is not ready.
+          // Snapshot from the config read at connect time: ownership must stay checkable while the client is not ready.
           ownership: { guildId: cfg.guildId, commandIds: settings.commandIds ?? {} },
+          // A command registered after connect only lives in the config file. Re-read it when the
+          // snapshot does not own an interaction, so a fresh registration answers without a restart.
+          refreshOwnership: async () => {
+            const latest = await loadConfig();
+            return latest ? { guildId: latest.guildId, commandIds: latest.queries?.commandIds ?? {} } : null;
+          },
           access: () => !isShuttingDown && client?.isReady() && activeConfig === cfg ? {
             guildId: cfg.guildId,
             channelId: runtime.activeChannelId,

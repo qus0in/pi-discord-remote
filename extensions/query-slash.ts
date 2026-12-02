@@ -97,9 +97,19 @@ type QueryOptions = {
   trustedHarnessRoot: string;
   access: () => Access | null;
   ownership: Ownership;
+  // Re-reads the latest config for the owner snapshot. Only consulted when the snapshot does not
+  // own the command, so registering a command and adding its id to the config takes effect without
+  // a reconnect. Must never widen permissions: guild and command id both have to match.
+  refreshOwnership?: () => Promise<Ownership | null>;
   timeoutMs?: number;
   run?: NotifyRunner;
 };
+
+// Ownership is the registered id in our guild. Never inferred from the command name: a command
+// registered elsewhere stays ignored instead of being answered.
+function owns(o: Ownership, interaction: { commandName: string; commandGuildId: string | null; commandId: string }): boolean {
+  return !!o.guildId && o.guildId === interaction.commandGuildId && o.commandIds[interaction.commandName as QueryName] === interaction.commandId;
+}
 
 // Every refusal is a fixed sentence: no user, guild, channel or token values.
 // An owned command always answers — an ephemeral acknowledgement inside Discord's 3s window,
@@ -123,22 +133,40 @@ function refusalReason(access: Access | null, interaction: {
   return null;
 }
 
-export function createQuerySlash({ trustedHarnessRoot, access, ownership, timeoutMs = 25_000, run = runNotify }: QueryOptions) {
+export function createQuerySlash({ trustedHarnessRoot, access, ownership: initialOwnership, refreshOwnership, timeoutMs = 25_000, run = runNotify }: QueryOptions) {
   if (!isAbsolute(trustedHarnessRoot)) throw new Error("Trusted harness root must be absolute");
   const file = join(trustedHarnessRoot, ".pi", "scripts", "notify.sh");
   const seen = new Map<string, number>();
   type Connection = Pick<Client, "on" | "off">;
   let current: Connection | undefined;
   let generation = 0;
+  // Latest known owner snapshot: the config read at connect time, replaced by a fresh read when an
+  // interaction arrives that the snapshot does not own. A stale snapshot would silently drop a newly
+  // registered command, which looks exactly like an outage.
+  let ownership = initialOwnership;
+
+  async function resolveOwnership(interaction: { commandName: string; commandGuildId: string | null; commandId: string }): Promise<boolean> {
+    if (owns(ownership, interaction)) return true;
+    if (!refreshOwnership) return false;
+    let fresh: Ownership | null;
+    try {
+      fresh = await refreshOwnership();
+    } catch {
+      return false;
+    }
+    if (!fresh) return false;
+    // Only a snapshot for the guild this handler serves may replace ours; anything else is ignored.
+    if (fresh.guildId !== ownership.guildId) return false;
+    ownership = fresh;
+    return owns(ownership, interaction);
+  }
 
   async function handle(interaction: Interaction, attachedGeneration: number) {
     if (!interaction.isChatInputCommand() || !Object.hasOwn(queries, interaction.commandName)) return;
     const name = interaction.commandName as QueryName;
-    // Ownership is the registered ID in our guild. Commands registered elsewhere stay ignored,
-    // never answered by name alone.
-    const ownsCommand = () => !!ownership.guildId && ownership.guildId === interaction.commandGuildId &&
-      ownership.commandIds[name] === interaction.commandId;
-    if (!ownsCommand() || interaction.deferred || interaction.replied) return;
+    const ownsCommand = () => owns(ownership, interaction);
+    if (!ownsCommand() && !(await resolveOwnership(interaction))) return;
+    if (interaction.deferred || interaction.replied) return;
     const now = Date.now();
     for (const [id, expiry] of seen) {
       if (expiry > now) break;
@@ -149,54 +177,62 @@ export function createQuerySlash({ trustedHarnessRoot, access, ownership, timeou
 
     // Acknowledge inside Discord's 3s window first; the reason or the result follows as one edit.
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const stillAllowed = () => attachedGeneration === generation && ownsCommand() &&
-      refusalReason(access(), interaction) === null;
-    const refuse = async (reason: string) => {
-      await interaction.editReply({ content: reason, allowedMentions: noMentions });
-    };
-    const first = refusalReason(access(), interaction);
-    if (first) {
-      await refuse(first);
-      return;
-    }
-
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let reply: InteractionEditReplyOptions;
+    // From here on the interaction is acknowledged: a throw would strand it unanswered, which is
+    // indistinguishable from a dead extension. Every path below ends with exactly one private edit.
     try {
-      const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          reject(new Error("query timeout"));
-        }, timeoutMs);
-      });
-      const collect = async () => {
-        const parts: string[] = [];
-        for (const args of queries[name].steps) {
-          controller.signal.throwIfAborted();
-          if (!stillAllowed()) throw new Error("access changed");
-          const result = (await run(file, [...args], trustedHarnessRoot, controller.signal)).trim();
-          if (!result) throw new Error("empty query output");
-          parts.push(result);
-        }
-        return parts.join("\n\n");
+      const stillAllowed = () => attachedGeneration === generation && ownsCommand() &&
+        refusalReason(access(), interaction) === null;
+      const refuse = async (reason: string) => {
+        await interaction.editReply({ content: reason, allowedMentions: noMentions });
       };
-      const output = await Promise.race([deadline, collect()]);
-      reply = output.length <= 2000 ? { content: output, allowedMentions: noMentions } : {
-        content: "전체 조회 결과를 첨부했습니다.", allowedMentions: noMentions,
-        files: [{ attachment: Buffer.from(output, "utf8"), name: `${name}.txt` }],
-      };
+      const first = refusalReason(access(), interaction);
+      if (first) {
+        await refuse(first);
+        return;
+      }
+
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let reply: InteractionEditReplyOptions;
+      try {
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("query timeout"));
+          }, timeoutMs);
+        });
+        const collect = async () => {
+          const parts: string[] = [];
+          for (const args of queries[name].steps) {
+            controller.signal.throwIfAborted();
+            if (!stillAllowed()) throw new Error("access changed");
+            const result = (await run(file, [...args], trustedHarnessRoot, controller.signal)).trim();
+            if (!result) throw new Error("empty query output");
+            parts.push(result);
+          }
+          return parts.join("\n\n");
+        };
+        const output = await Promise.race([deadline, collect()]);
+        reply = output.length <= 2000 ? { content: output, allowedMentions: noMentions } : {
+          content: "전체 조회 결과를 첨부했습니다.", allowedMentions: noMentions,
+          files: [{ attachment: Buffer.from(output, "utf8"), name: `${name}.txt` }],
+        };
+      } catch {
+        reply = { content: controller.signal.aborted ? "조회 시간이 초과되었습니다." : "조회에 실패했습니다.", allowedMentions: noMentions };
+      } finally {
+        clearTimeout(timer);
+      }
+      if (stillAllowed()) {
+        await interaction.editReply(reply);
+        return;
+      }
+      // Access changed mid-flight: one refusal, never the in-flight output.
+      await refuse(refusalReason(access(), interaction) ?? "이 명령을 사용할 수 없습니다.");
     } catch {
-      reply = { content: controller.signal.aborted ? "조회 시간이 초과되었습니다." : "조회에 실패했습니다.", allowedMentions: noMentions };
-    } finally {
-      clearTimeout(timer);
+      // The acknowledgement already succeeded, so the user is watching a pending reply. Replace it
+      // with a fixed sentence; if Discord refuses that too there is nothing left to answer.
+      await interaction.editReply({ content: "조회에 실패했습니다.", allowedMentions: noMentions }).catch(() => {});
     }
-    if (stillAllowed()) {
-      await interaction.editReply(reply);
-      return;
-    }
-    // Access changed mid-flight: one refusal, never the in-flight output.
-    await refuse(refusalReason(access(), interaction) ?? "이 명령을 사용할 수 없습니다.");
   }
 
   function onInteraction(interaction: Interaction) {
