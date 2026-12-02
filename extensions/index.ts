@@ -1374,8 +1374,8 @@ export default function (pi: ExtensionAPI) {
         // Explicit administrative action only; never register on start/reconnect.
         case "register-query": {
           const name = parts[1];
-          if (parts.length !== 2 || !["usage", "role", "agents"].includes(name)) {
-            ctx.ui.notify("Usage: /pi-discord-remote register-query <usage|role|agents>", "error");
+          if (parts.length !== 2 || !["usage", "role", "agents", "report"].includes(name)) {
+            ctx.ui.notify("Usage: /pi-discord-remote register-query <usage|role|agents|report>", "error");
             return;
           }
           const local = client;
