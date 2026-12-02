@@ -5,10 +5,13 @@ import {
   type APIApplicationCommand, type Client, type Interaction, type InteractionEditReplyOptions, type REST,
 } from "discord.js";
 
+// 조회 응답은 Discord 본문으로 바로 보이므로 간결 출력(--brief/--detail 없음)을 쓴다.
+// 미지정 역할 섬션과 Herdr 패널 식별자는 조회 응답에 싣지 않는다.
 const queries = {
   usage: { description: "최신 사용량 조회", steps: [["usage", "--fresh", "--no-send"]] },
-  role: { description: "역할 등록 및 추천 조회", steps: [["role-inventory", "--no-send"], ["tier", "--no-send"]] },
-  agents: { description: "에이전트 현황 조회", steps: [["status", "--no-send"]] },
+  role: { description: "역할 등록 및 추천 조회", steps: [["tier", "--no-send", "--brief"]] },
+  agents: { description: "에이전트 현황 조회", steps: [["status", "--no-send", "--brief"]] },
+  report: { description: "전체 상황 요약", steps: [["report-brief", "--no-send"]] },
 } as const;
 type QueryName = keyof typeof queries;
 const queryNames = Object.keys(queries) as QueryName[];
