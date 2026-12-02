@@ -7,21 +7,19 @@ import { describe, expect, it, vi } from "vitest";
 import { createQuerySlash, planMissingGuildQueryCommands, registerGuildQueryCommand } from "../query-slash.js";
 
 const root = "/synthetic/harness";
-const access = {
-  guildId: "guild", channelId: "active", allowedUserIds: ["operator"],
-  commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id" },
-};
+const ownership = { guildId: "guild", commandIds: { usage: "usage-id", role: "role-id", agents: "agents-id" } };
+const access = { guildId: "guild", channelId: "active", allowedUserIds: ["operator"] };
 const runner = () => vi.fn(async (_file: string, args: readonly string[], _cwd: string, _signal: AbortSignal) => args[0] ?? "");
-function interaction(commandName: keyof typeof access.commandIds = "usage", overrides: Record<string, unknown> = {}) {
+function interaction(commandName: keyof typeof ownership.commandIds = "usage", overrides: Record<string, unknown> = {}) {
   return {
     id: "interaction", guildId: "guild", channelId: "active", user: { id: "operator", bot: false },
-    commandName, commandGuildId: "guild", commandId: access.commandIds[commandName], options: { data: [] }, isChatInputCommand: () => true,
+    commandName, commandGuildId: "guild", commandId: ownership.commandIds[commandName], options: { data: [] }, isChatInputCommand: () => true,
     deferReply: vi.fn(async () => {}), editReply: vi.fn(async (_reply: unknown) => {}), ...overrides,
   };
 }
 function setup(options: Partial<Parameters<typeof createQuerySlash>[0]> = {}) {
   const run = runner();
-  const controller = createQuerySlash({ trustedHarnessRoot: root, access: () => access, run, ...options });
+  const controller = createQuerySlash({ trustedHarnessRoot: root, access: () => access, ownership, run, ...options });
   const client = new EventEmitter();
   controller.attach(client as Client);
   return { run, controller, client, emit: (i: ReturnType<typeof interaction>) => client.emit(Events.InteractionCreate, i) };
@@ -47,15 +45,63 @@ describe("Discord query slash", () => {
   });
 
   it.each([
-    { channelId: "other" }, { guildId: "other" }, { guildId: null },
-    { user: { id: "other", bot: false } }, { user: { id: "operator", bot: true } },
-    { options: { data: [{ name: "args", value: "fixture" }] } },
+    { user: { id: "other", bot: false } },
+    { user: { id: "operator", bot: true } },
   ])("denies unauthorized or malformed interactions: %j", async overrides => {
     const { emit, run } = setup();
     const i = interaction("usage", overrides);
     emit(i);
     await result(i, "이 명령을 사용할 권한이 없습니다.");
     expect(i.deferReply).toHaveBeenCalledExactlyOnceWith({ flags: MessageFlags.Ephemeral });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  // A denial reason is the difference between an outage and a misconfiguration:
+  // every owned command answered once, ephemerally, inside Discord's 3s acknowledgement window.
+  it.each([
+    ["채널 불일치", () => ({ ...access, channelId: "other" }), {}, "세션에 연결된 채널에서만 사용할 수 있습니다."],
+    ["채널 미연결", () => ({ ...access, channelId: null }), {}, "세션에 연결된 채널이 없습니다."],
+    ["서버 불일치", () => ({ ...access, guildId: "other" }), {}, "세션이 연결된 서버에서만 사용할 수 있습니다."],
+    ["세션 미연결", () => null, {}, "Discord 세션이 연결되지 않았습니다."],
+    ["옵션 포함", () => access, { options: { data: [{ name: "args", value: "fixture" }] } }, "이 명령은 옵션 없이 실행해야 합니다."],
+  ])("answers one private reason instead of staying silent: %s", async (_label, accessFn, overrides, content) => {
+    const { emit, run } = setup({ access: accessFn as () => typeof access });
+    const i = interaction("usage", overrides);
+    emit(i);
+    await result(i, content);
+    expect(i.deferReply).toHaveBeenCalledExactlyOnceWith({ flags: MessageFlags.Ephemeral });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("keeps every refusal free of ids, tokens and usernames", async () => {
+    const reasons: string[] = [];
+    for (const accessFn of [() => null, () => ({ ...access, channelId: null }), () => ({ ...access, channelId: "other" }),
+      () => ({ ...access, guildId: "other" }), () => ({ ...access, allowedUserIds: ["someone-else"] })]) {
+      const { emit } = setup({ access: accessFn as () => typeof access });
+      const i = interaction("usage");
+      emit(i);
+      await vi.waitFor(() => expect(i.editReply).toHaveBeenCalledTimes(1));
+      const reply = i.editReply.mock.calls[0]?.[0] as { content: string };
+      reasons.push(reply.content);
+    }
+    for (const reason of reasons) expect(reason).not.toMatch(/[0-9]$|[0-9]{2}|token|usage-id|guild|active/);
+  });
+
+  it("still ignores unowned commands even while the client is not ready", async () => {
+    const { emit, run } = setup({ access: () => null });
+    const foreignId = interaction("usage", { commandId: "foreign-id" });
+    const foreignGuild = interaction("usage", { commandGuildId: "other" });
+    const foreignName = interaction("usage", { commandName: "deploy" });
+    const dm = interaction("usage", { commandGuildId: null, guildId: null });
+    emit(foreignId);
+    emit(foreignGuild);
+    emit(foreignName);
+    emit(dm);
+    await new Promise(resolve => setImmediate(resolve));
+    for (const i of [foreignId, foreignGuild, foreignName, dm]) {
+      expect(i.deferReply).not.toHaveBeenCalled();
+      expect(i.editReply).not.toHaveBeenCalled();
+    }
     expect(run).not.toHaveBeenCalled();
   });
 
@@ -82,14 +128,13 @@ describe("Discord query slash", () => {
   });
 
   it.each([
-    { channelId: "other" }, { guildId: "other" }, { guildId: null },
-    { user: { id: "stranger", bot: true } },
+    { channelId: "other" }, { user: { id: "stranger", bot: true } },
     { options: { data: [{ name: "args", value: "fixture" }] } },
   ])("keeps guild, channel, bot and option checks under the allowAllUsers opt-in: %j", async overrides => {
     const { emit, run } = setup({ access: () => openAccess });
     const i = interaction("usage", { ...stranger, ...overrides });
     emit(i);
-    await result(i, "이 명령을 사용할 권한이 없습니다.");
+    await vi.waitFor(() => expect(i.editReply).toHaveBeenCalledTimes(1));
     expect(run).not.toHaveBeenCalled();
   });
 
@@ -143,7 +188,7 @@ describe("Discord query slash", () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     channelId = "switched";
     finish("private output");
-    await result(i, "이 명령을 사용할 권한이 없습니다.");
+    await result(i, "세션에 연결된 채널에서만 사용할 수 있습니다.");
   });
 
   it("never queries after Discord rejects the acknowledgement", async () => {
